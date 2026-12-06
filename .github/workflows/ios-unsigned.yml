@@ -1,0 +1,74 @@
+name: Build unsigned Cage iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cage-ios-unsigned
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/bindings/go.mod
+          cache: false
+      - name: Record build environment
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          git rev-parse HEAD | tee dist/SOURCE_COMMIT.txt
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          node --version
+          go version
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+      - name: Build native library and unsigned device application
+        run: bash mobile/build.sh ios
+      - name: Build release application without signing
+        run: |
+          set -euo pipefail
+          xcodebuild -project mobile/ios/CageMobile.xcodeproj             -target CageMobile -configuration Release -sdk iphoneos             -destination 'generic/platform=iOS'             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY='' ARCHS=arm64             SYMROOT="$PWD/mobile/.build/ios/release-products"             OBJROOT="$PWD/mobile/.build/ios/release-obj" build
+      - name: Package and verify unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$PWD/mobile/.build/ios/release-products/Release-iphoneos/CageMobile.app"
+          test -d "$app"
+          plutil -lint "$app/Info.plist"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          lipo -verify_arch arm64 "$app/$executable"
+          test -d "$app/mobile-ui"
+          test ! -e "$app/embedded.mobileprovision"
+          mkdir -p package/Payload
+          ditto "$app" package/Payload/CageMobile.app
+          (cd package && zip -qry ../dist/Cage-unsigned.ipa Payload)
+          unzip -t dist/Cage-unsigned.ipa
+          (cd dist && shasum -a 256 Cage-unsigned.ipa > SHA256SUMS.txt)
+          printf '%s\n' 'Unsigned iPhone build. Sign locally in Feather using your own certificate and matching provisioning profile. No Apple credentials were used in this build.' > dist/README.txt
+      - name: Upload IPA and provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Cage-iOS-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
