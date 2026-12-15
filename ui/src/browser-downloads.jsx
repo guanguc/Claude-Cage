@@ -21,6 +21,7 @@ import {
   runtimeURL,
 } from "./client-context.mjs";
 import { translate, useTranslation } from "./interface-language.mjs";
+import { nativeChooserMatches, runNativeDesktopChooser } from "./desktop-file-routing.mjs";
 
 export function useDownloadNotifications(
   downloads = [],
@@ -84,7 +85,9 @@ function desktopFilesPollDelay(failures, windowVisible) {
   return Math.min((windowVisible ? 1500 : 4500) * 2 ** Math.min(failures, 4), 15000);
 }
 
-export function useDesktopFiles(ready, onStatus, desktopVisible, windowVisible = true) {
+// nativeDesktops lists the desktop IDs on screen whose choosers the native
+// bridge may answer (see nativeChooserDesktops); null answers none.
+export function useDesktopFiles(ready, onStatus, nativeDesktops, windowVisible = true) {
   const connection = getClientContext().connection_id;
   const windowShown = useRef(windowVisible);
   windowShown.current = windowVisible;
@@ -94,8 +97,13 @@ export function useDesktopFiles(ready, onStatus, desktopVisible, windowVisible =
     if (windowVisible) wake.current?.();
   }, [windowVisible]);
   const [files, setFiles] = useState({ uploads: [], downloads: [] });
-  const viewVisible = useRef(desktopVisible);
-  viewVisible.current = desktopVisible;
+  const viewDesktops = useRef(nativeDesktops);
+  viewDesktops.current = nativeDesktops;
+  const desktopsKey = nativeDesktops?.join(",") || "";
+  useEffect(() => {
+    // A chooser already pending for the desktop just shown opens at once.
+    if (desktopsKey) wake.current?.();
+  }, [desktopsKey]);
   const status = useRef(onStatus);
   status.current = onStatus;
   useEffect(() => {
@@ -106,7 +114,7 @@ export function useDesktopFiles(ready, onStatus, desktopVisible, windowVisible =
     let disposed = false,
       timer,
       failures = 0;
-    const handled = new Set();
+    const handled = new Map();
     let polling = false;
     const poll = async () => {
       polling = true;
@@ -119,30 +127,19 @@ export function useDesktopFiles(ready, onStatus, desktopVisible, windowVisible =
             downloads: value.downloads || [],
           });
         for (const request of value.uploads || []) {
-          if (disposed || !viewVisible.current || !nativeAvailable()) break;
-          if (request.directory || (request.kind && request.kind !== "chooser") || handled.has(request.id)) continue;
-          const body = { target: "desktop", id: request.id };
-          try {
-            assertConnection(connection);
-            const selection = await native("chooseUploadFiles", { multiple: request.multiple });
-            assertConnection(connection);
-            if (selection.canceled) {
-              await api("/input/files/cancel", body);
-            } else {
-              await native("uploadHostFiles", { ...body, selection: selection.fileSelection });
-              await api("/input/files/finish", body);
-              status.current?.("所选文件已交给 Claude Desktop");
-            }
-          } catch (error) {
-            assertConnection(connection);
-            await api("/input/files/cancel", body);
-            status.current?.(error.message);
-          }
-          handled.add(request.id);
+          if (disposed || !nativeAvailable()) break;
+          if (request.directory || (request.kind && request.kind !== "chooser") || handled.get(request.id) === "done") continue;
+          // Re-read for each request: the view may change while a chooser is open.
+          if (!nativeChooserMatches(request, viewDesktops.current)) continue;
+          const state = await runNativeDesktopChooser({
+            request, state: handled.get(request.id), connection, assertConnection, native, api,
+            onStatus: message => { if (!disposed) status.current?.(message); },
+          });
+          handled.set(request.id, state);
         }
         for (const request of value.opens || []) {
           if (disposed || handled.has(request.id)) continue;
-          handled.add(request.id);
+          handled.set(request.id, "done");
           try {
             assertConnection(connection);
             if (!nativeAvailable()) {
